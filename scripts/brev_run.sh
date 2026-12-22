@@ -1,11 +1,17 @@
 #!/usr/bin/env bash
-# Run the cup-stacking data collection on a rented Brev VM (SSH shell, not the noVNC container).
+# Record, train and evaluate cup stacking on a rented Brev VM (SSH shell, not the noVNC container).
 #
 #   bash scripts/brev_run.sh check                 GPU, driver, disk (changes nothing)
 #   bash scripts/brev_run.sh driver                replace the driver by 580 (asks first), then reboot
 #   bash scripts/brev_run.sh install               libraries + simulator environment (about 20 GB)
 #   bash scripts/brev_run.sh record <name> <n>     record headless; n = attempts in total, so use a larger n to add episodes
 #   bash scripts/brev_run.sh upload <name>         upload the dataset (private) to Hugging Face
+#   bash scripts/brev_run.sh install-train         training environment
+#   bash scripts/brev_run.sh speed <name>          train 120 steps and estimate the full time and cost
+#   bash scripts/brev_run.sh train <name> <job> [steps]   train ACT in the background, then upload the model (private)
+#   bash scripts/brev_run.sh log <job>             show the training progress
+#   bash scripts/brev_run.sh upload-model <job>    upload the newest checkpoint again
+#   bash scripts/brev_run.sh eval <job> [rounds]   success rate in the simulator (default 50 rounds)
 #
 # This VM type cannot be paused: upload first, then DELETE the instance on brev.nvidia.com.
 set -euo pipefail
@@ -76,12 +82,97 @@ PY
 upload() {
     need_name "${1:-}"; sim_env
     [ -f "datasets/$HF_USER/$1/meta/info.json" ] || die "no dataset datasets/$HF_USER/$1"
-    hf auth whoami >/dev/null 2>&1 || die "log in first: source scripts/sim_env.sh && hf auth login"
-    hf upload "$HF_USER/$1" "datasets/$HF_USER/$1" --repo-type dataset --private
+    ! hf auth whoami 2>&1 | grep -q "Not logged in" || die "log in first: source scripts/sim_env.sh && hf auth login"
+    hf upload "$HF_USER/$1" "datasets/$HF_USER/$1" --repo-type dataset --private || die "dataset upload failed; do NOT delete the VM yet"
     echo "UPLOAD OK: https://huggingface.co/datasets/$HF_USER/$1"
 }
 
+# ---- Training (general environment .venv, no simulator) ----
+install_train() { make install-gen; echo "TRAIN INSTALL OK"; }
+
+train_env() {
+    BIN=.venv/bin; [ -d "$BIN" ] || BIN=.venv/Scripts   # Scripts: Windows
+    [ -d "$BIN" ] || die "run install-train first"
+    export PYTHONUTF8=1
+}
+
+need_dataset() { [ -f "datasets/$HF_USER/$1/meta/info.json" ] || die "no dataset datasets/$HF_USER/$1"; }
+# whoami exits with 0 even when nobody is logged in, so read its text.
+logged_in() { ! "$BIN/hf" auth whoami 2>&1 | grep -q "Not logged in"; }
+
+act() {  # act <dataset> <output_dir> <job> <steps> <extra flags...>
+    local ds="$1" out="$2" job="$3" steps="$4"; shift 4
+    "$BIN/lerobot-train" --dataset.repo_id="$HF_USER/$ds" --dataset.root="datasets/$HF_USER/$ds" \
+        --policy.type=act --policy.device=cuda --policy.push_to_hub=false \
+        --policy.chunk_size=100 --policy.n_action_steps=100 --batch_size=8 \
+        --output_dir="$out" --job_name="$job" --steps="$steps" "$@"
+}
+
+speed() {
+    need_name "${1:-}"; train_env; need_dataset "$1"
+    local out="outputs/speed/$(date +%Y%m%d-%H%M%S)"; mkdir -p outputs/speed
+    act "$1" "$out" speed 120 --log_freq=20 --save_checkpoint=false --wandb.enable=false >"$out.log" 2>&1 \
+        || { tail -n 20 "$out.log"; die "speed test failed; full log: $out.log"; }
+    # Average of the logged steps after the first 20 (start-up is slow).
+    tr '\r' '\n' <"$out.log" | grep -oE 'updt_s:[0-9.]+ data_s:[0-9.]+' | tail -n +2 | tr ':' ' ' \
+        | awk -v price="${PRICE:-1.18}" '{t+=$2+$4; n++} END {if (!n) exit 1; t/=n; h=t*100000/3600;
+            printf "SPEED %.2f steps/s; 100000 steps: about %.1f hours, about $%.2f\n", 1/t, h, h*price}'
+}
+
+train() {
+    need_name "${1:-}"; need_name "${2:-}"; local steps="${3:-100000}"
+    [[ "$steps" =~ ^[1-9][0-9]*$ ]] || die "steps must be a number"
+    train_env; need_dataset "$1"
+    [ ! -e "outputs/train/$2" ] || die "outputs/train/$2 exists; choose another job name"
+    logged_in || die "log in first, or the model cannot be uploaded: $BIN/hf auth login"
+    local wandb=false
+    if [ -n "${WANDB_API_KEY:-}" ] || grep -qs "api.wandb.ai" ~/.netrc ~/_netrc; then wandb=true
+    else echo "NOTE: not logged in to Weights & Biases, so no online curves ($BIN/wandb login); the loss is still in the log."; fi
+    mkdir -p outputs/logs
+    # nohup: training continues when the SSH connection drops.
+    nohup bash scripts/brev_run.sh _train_job "$1" "$2" "$steps" "$wandb" >"outputs/logs/$2.log" 2>&1 </dev/null &
+    echo "TRAINING STARTED (pid $!). Progress: bash scripts/brev_run.sh log $2"
+}
+
+_train_job() {
+    train_env
+    act "$1" "outputs/train/$2" "$2" "$3" --save_freq=20000 --wandb.enable="$4" || { echo "TRAINING FAILED"; exit 1; }
+    echo "TRAINING FINISHED"
+    ( upload_model "$2" ) || { echo "MODEL UPLOAD FAILED: run upload-model before deleting the VM"; exit 1; }
+}
+
+log() {
+    need_name "${1:-}"; [ -f "outputs/logs/$1.log" ] || die "no log for $1"
+    tr '\r' '\n' <"outputs/logs/$1.log" | grep -v '^$' | tail -n 8
+}
+
+upload_model() {
+    need_name "${1:-}"; train_env
+    local dir="outputs/train/$1/checkpoints/last/pretrained_model"
+    [ -f "$dir/model.safetensors" ] || die "no checkpoint for $1"
+    "$BIN/hf" upload "$HF_USER/$1" "$dir" --repo-type model --private || die "model upload failed; do NOT delete the VM yet"
+    echo "MODEL UPLOAD OK: https://huggingface.co/$HF_USER/$1"
+}
+
+evaluate() {
+    need_name "${1:-}"; local rounds="${2:-50}"
+    [[ "$rounds" =~ ^[1-9][0-9]*$ ]] || die "rounds must be a number"
+    local dir="outputs/train/$1/checkpoints/last/pretrained_model"
+    [ -f "$dir/model.safetensors" ] || die "no checkpoint for $1"
+    check; sim_env; mkdir -p outputs/logs
+    local out="outputs/logs/eval_$1_$(date +%Y%m%d-%H%M%S).log"
+    python scripts/rollout.py --task="${EVAL_FILE:-eval/cup_stacking_eval.py}" --policy_type=lerobot-act \
+        --policy_checkpoint_path="$dir" --device=cuda --enable_cameras --headless \
+        --eval_rounds="$rounds" --seed="${SEED:-42}" 2>&1 | tee "$out"
+    # The simulator can exit without an error code, so require the final line.
+    grep -E "Final success rate|per-episode log written" "$out" || die "evaluation did not finish; log: $out"
+    echo "EVAL OK. Copy outputs/rollout/ and $out off this VM before deleting it."
+}
+
 case "${1:-}" in
-    check|driver|install|record|upload) cmd="$1"; shift; "$cmd" "$@" ;;
-    *) sed -n '2,10p' "${BASH_SOURCE[0]}"; exit 1 ;;
+    check|driver|install|record|upload|speed|train|_train_job|log) cmd="$1"; shift; "$cmd" "$@" ;;
+    install-train) install_train ;;
+    upload-model) shift; upload_model "$@" ;;
+    eval) shift; evaluate "$@" ;;
+    *) sed -n '2,16p' "${BASH_SOURCE[0]}"; exit 1 ;;
 esac
