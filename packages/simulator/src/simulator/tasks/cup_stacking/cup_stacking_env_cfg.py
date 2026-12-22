@@ -1,4 +1,5 @@
 import math
+import os
 
 import isaaclab.sim as sim_utils
 import torch
@@ -13,6 +14,7 @@ from leisaac.utils.general_assets import parse_usd_and_create_subassets
 from leisaac.utils.domain_randomization import domain_randomization
 from simulator import ASSETS_ROOT
 from simulator.assets.scenes.kitchen import KITCHEN_CFG, KITCHEN_USD_PATH
+from simulator.utils.stratified_events import stratified_starts
 from simulator.utils.domain_randomization import (
     randomize_light_conditions,
     choose_object_reference_forms,
@@ -149,6 +151,34 @@ class CupStackingEnvCfg(SingleArmFrankaTaskEnvCfg):
         }
 
         parse_usd_and_create_subassets(KITCHEN_USD_PATH, self)
+
+        # CP_PROFILE selects the start conditions of the recorded episodes (rollout never uses this file):
+        #   shipped (default)  the course's narrow ranges, sampled uniformly
+        #   wide               the public evaluation area plus 2 cm per side and its light range, dealt evenly over
+        #                      grid cells; CP_FOCUS_LOG=<rollout log> gives the cells with more failures more episodes
+        profile = os.environ.get("CP_PROFILE", "shipped")
+        if profile == "wide":
+            domain_randomization(
+                self,
+                random_options=[
+                    stratified_starts(
+                        areas={
+                            "blue_cup": ((8.78, 9.02), (6.36, 6.60)),
+                            "pink_cup": ((8.98, 9.22), (6.36, 6.60)),
+                        },
+                        object_grid=(4, 4),
+                        min_distance=0.11,
+                        light="rect_light",
+                        light_area=((2500.0, 8000.0), (3000.0, 6500.0)),
+                        light_grid=(3, 3),
+                        focus_log=os.environ.get("CP_FOCUS_LOG") or None,
+                    ),
+                    choose_object_reference_forms(self.reference_weights),
+                ],
+            )
+            return
+        if profile != "shipped":
+            raise ValueError(f"CP_PROFILE must be 'shipped' or 'wide', not '{profile}'")
 
         domain_randomization(
             self,

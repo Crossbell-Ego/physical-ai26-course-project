@@ -13,6 +13,15 @@
 #   bash scripts/brev_run.sh upload-model <job>    upload the newest checkpoint again
 #   bash scripts/brev_run.sh eval <job> [rounds]   success rate in the simulator (default 50 rounds)
 #
+# The whole experiment, unattended (stops at the first problem; progress: log all):
+#   bash scripts/brev_run.sh all
+# or step by step (each needs the previous one to be finished; test first with record/speed):
+#   bash scripts/brev_run.sh round1   record cp_shipped and cp_wide, upload, verify, train act_shipped and act_wide
+#   bash scripts/brev_run.sh round2   evaluate both, record more where act_wide failed (cp_focus), train act_focus
+#   bash scripts/brev_run.sh round3   evaluate act_focus, compare everything, make the figures
+#
+# Recording options (environment variables): CP_PROFILE=shipped|wide, CP_FOCUS_LOG=<rollout log>, NUM_ENVS=<n>
+#
 # This VM type cannot be paused: upload first, then DELETE the instance on brev.nvidia.com.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -66,7 +75,7 @@ record() {
     check; sim_env
     local dir="datasets/$HF_USER/$1" resume=()
     [ ! -e "$dir" ] || resume=(--resume)
-    python scripts/datagen/generate.py --task "$TASK" --num_demos "$2" \
+    python scripts/datagen/generate.py --task "$TASK" --num_demos "$2" --num_envs "${NUM_ENVS:-1}" \
         --device cuda --enable_cameras --headless --record --use_lerobot_recorder \
         --lerobot_dataset_repo_id "$HF_USER/$1" "${resume[@]}"
     # The simulator can exit without an error code, so look at what was really saved.
@@ -131,6 +140,7 @@ train() {
     mkdir -p outputs/logs
     # nohup: training continues when the SSH connection drops.
     nohup bash scripts/brev_run.sh _train_job "$1" "$2" "$steps" "$wandb" >"outputs/logs/$2.log" 2>&1 </dev/null &
+    echo $! >"outputs/logs/$2.pid"
     echo "TRAINING STARTED (pid $!). Progress: bash scripts/brev_run.sh log $2"
 }
 
@@ -166,13 +176,114 @@ evaluate() {
         --eval_rounds="$rounds" --seed="${SEED:-42}" 2>&1 | tee "$out"
     # The simulator can exit without an error code, so require the final line.
     grep -E "Final success rate|per-episode log written" "$out" || die "evaluation did not finish; log: $out"
+    # Keep the per-episode log under a readable name.
+    local jsonl; jsonl="$(ls -t outputs/rollout/*.jsonl | head -n1)"
+    mkdir -p outputs/report; cp "$jsonl" "outputs/report/$1_seed${SEED:-42}.jsonl"
     echo "EVAL OK. Copy outputs/rollout/ and $out off this VM before deleting it."
 }
 
+# ---- The experiment: shipped ranges -> wide, evenly dealt -> extra episodes where the policy failed ----
+N="${N:-96}"; ROUNDS="${ROUNDS:-100}"; STEPS="${STEPS:-100000}"
+run() { echo "=== $*"; bash "${SELF:-scripts/brev_run.sh}" "$@"; }   # own process: the two environments must not mix
+
+verify_data() {  # coverage under my_specs; "not met" is a result, not an error
+    mkdir -p outputs/report
+    train_env
+    "$BIN/python" scripts/store.py ingest --dataset "datasets/$HF_USER/$1"
+    "$BIN/python" scripts/store.py verify --store "stores/$1" --spec my_specs/object_pose.ttl my_specs/image_augmentation.ttl \
+        | tee "outputs/report/$1_verify.txt" || true
+    "$BIN/python" scripts/analyze_experiment.py smooth "datasets/$HF_USER/$1" | tee "outputs/report/$1_smooth.txt"
+}
+
+compare_data() {  # <dataset> <job>
+    train_env
+    "$BIN/python" scripts/store.py compare --store "stores/$1" --spec my_specs/object_pose.ttl my_specs/image_augmentation.ttl \
+        --rollout-log "outputs/report/$2_seed42.jsonl" | tee "outputs/report/$2_compare.txt" || true
+}
+
+finished() { grep -q "TRAINING FINISHED" "outputs/logs/$1.log" 2>/dev/null || die "$1 has not finished training: bash scripts/brev_run.sh log $1"; }
+
+enough() {  # stop before paying for a training on a bad dataset
+    train_env
+    local n; n="$("$BIN/python" -c 'import json,sys; print(json.load(open(sys.argv[1]))["total_episodes"])' "datasets/$HF_USER/$1/meta/info.json" | tr -d '\r')"
+    echo "$1: $n of $2 attempts saved"
+    [ "$((n * 100))" -ge "$(($2 * 70))" ] || die "$1 has too few successful episodes; look at the recording before training"
+}
+
+wait_job() {  # until the training has finished, its upload included
+    local pid; pid="$(cat "outputs/logs/$1.pid")"
+    echo "waiting for $1 since $(date '+%F %T')"
+    while kill -0 "$pid" 2>/dev/null; do sleep "${POLL:-60}"; done
+    finished "$1"
+    grep -q "MODEL UPLOAD OK" "outputs/logs/$1.log" || echo "WARNING: the model $1 is NOT uploaded; run upload-model $1 before deleting the VM"
+}
+
+all() {
+    train_env; logged_in || die "log in first: $BIN/hf auth login"
+    [ -f .venv-sim/bin/activate ] || die "run install first"
+    [ ! -e "datasets/$HF_USER/cp_shipped" ] && [ ! -e "datasets/$HF_USER/cp_wide" ] || die "cp_shipped or cp_wide exists already; use round1..round3"
+    mkdir -p outputs/logs
+    nohup bash scripts/brev_run.sh _all >outputs/logs/all.log 2>&1 </dev/null &
+    echo "STARTED. You can disconnect. Progress: bash scripts/brev_run.sh log all"
+    echo "This VM costs money until you DELETE it, also after everything has finished."
+}
+
+_all() {
+    trap 'c=$?; [ $c = 0 ] || echo "ALL STOPPED at $(date "+%F %T") because of the problem above. The VM still costs money."' EXIT
+    run round1; wait_job act_shipped; wait_job act_wide
+    run round2; wait_job act_focus
+    run round3
+    echo "ALL DONE at $(date '+%F %T'). Download report_files.tgz, check the uploads, then DELETE this VM."
+}
+
+round1() {
+    train_env; logged_in || die "log in first: $BIN/hf auth login"
+    mkdir -p outputs/report
+    CP_PROFILE=shipped run record cp_shipped "$N"
+    CP_PROFILE=wide run record cp_wide "$N"
+    enough cp_shipped "$N"; enough cp_wide "$N"
+    local d; for d in cp_shipped cp_wide; do run upload "$d"; run verify_data "$d"; done
+    run train cp_shipped act_shipped "$STEPS"
+    run train cp_wide act_wide "$STEPS"
+    echo "ROUND 1: both trainings run in the background. When both are finished: round2"
+}
+
+round2() {
+    finished act_shipped; finished act_wide
+    [ ! -e "datasets/$HF_USER/cp_focus" ] || die "cp_focus exists already"
+    SEED=42 run eval act_shipped "$ROUNDS"
+    SEED=42 run eval act_wide "$ROUNDS"
+    # Another seed decides where to add data, so the seed-42 runs stay an unseen test.
+    SEED=7 run eval act_wide "$ROUNDS"
+    run compare_data cp_shipped act_shipped; run compare_data cp_wide act_wide
+    cp -r "datasets/$HF_USER/cp_wide" "datasets/$HF_USER/cp_focus"
+    CP_PROFILE=wide CP_FOCUS_LOG="$PWD/outputs/report/act_wide_seed7.jsonl" run record cp_focus "$((2 * N))"
+    enough cp_focus "$((2 * N))"
+    run upload cp_focus; run verify_data cp_focus
+    run train cp_focus act_focus "$STEPS"
+    echo "ROUND 2: training runs in the background. When it is finished: round3"
+}
+
+round3() {
+    finished act_focus; train_env
+    SEED=42 run eval act_focus "$ROUNDS"
+    run compare_data cp_focus act_focus
+    local r=outputs/report
+    { "$BIN/python" scripts/analyze_experiment.py rollout $r/act_shipped_seed42.jsonl $r/act_wide_seed42.jsonl
+      "$BIN/python" scripts/analyze_experiment.py rollout $r/act_wide_seed42.jsonl $r/act_focus_seed42.jsonl; } | tee $r/results.txt
+    "$BIN/python" scripts/analyze_experiment.py sampling
+    "$BIN/python" scripts/analyze_experiment.py loss outputs/logs/act_{shipped,wide,focus}.log
+    cp -r stores $r/
+    tar czf report_files.tgz -C outputs report
+    "$BIN/hf" upload "$HF_USER/cp_report" report_files.tgz --repo-type dataset --private || echo "WARNING: report_files.tgz is NOT uploaded; download it"
+    echo "ROUND 3 OK. Download report_files.tgz, then delete this VM."
+}
+
 case "${1:-}" in
+    all|_all|round1|round2|round3|verify_data|compare_data) cmd="$1"; shift; "$cmd" "$@" ;;
     check|driver|install|record|upload|speed|train|_train_job|log) cmd="$1"; shift; "$cmd" "$@" ;;
     install-train) install_train ;;
     upload-model) shift; upload_model "$@" ;;
     eval) shift; evaluate "$@" ;;
-    *) sed -n '2,16p' "${BASH_SOURCE[0]}"; exit 1 ;;
+    *) sed -n '2,25p' "${BASH_SOURCE[0]}"; exit 1 ;;
 esac
