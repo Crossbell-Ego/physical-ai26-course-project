@@ -607,6 +607,35 @@ def reset_rollout_round(env, episode_start: int):
         env._rollout_explicit_reset = False
 
 
+class FrameSaver:
+    """Save the front camera once per simulated second to outputs/report/frames/<job>_seed<seed>/, for failure analysis.
+
+    It only reads observations. Any problem switches it off with a message, so it cannot change or stop an evaluation.
+    """
+
+    def __init__(self, checkpoint: str, seed: int, every: int = 60):
+        from pathlib import Path
+
+        parts = Path(checkpoint).parts
+        job = parts[parts.index("checkpoints") - 1] if "checkpoints" in parts else "policy"
+        self.root, self.every, self.on = Path("outputs/report/frames") / f"{job}_seed{seed}", every, True
+
+    def save(self, obs: dict, step: int, first_episode: int, active) -> None:
+        if not self.on or step % self.every:
+            return
+        try:
+            from PIL import Image
+
+            for e in active:
+                folder = self.root / f"ep{first_episode + e:03d}"
+                folder.mkdir(parents=True, exist_ok=True)
+                image = obs["front"][e].detach().cpu().numpy().astype("uint8")
+                Image.fromarray(image).save(folder / f"{step // self.every:02d}s.jpg", quality=80)
+        except Exception as error:
+            self.on = False
+            print(f"[rollout] frame saving switched off: {error!r}", flush=True)
+
+
 def main():
     task_id = resolve_task(args_cli.task)
     args_cli.task = task_id
@@ -677,6 +706,7 @@ def main():
         debug_policy_shapes=args_cli.debug_policy_shapes,
     )
 
+    frames = FrameSaver(args_cli.policy_checkpoint_path, env_cfg.seed)
     rate_limiter = RateLimiter(args_cli.step_hz)
     controller = Controller()
     controller.reset()
@@ -732,12 +762,16 @@ def main():
         # slow/failed extra env cannot keep the round alive or affect results.
         done_mask[batch:] = True
 
+        frame_step = 0
         while simulation_app.is_running():
             with torch.inference_mode():
                 if controller.reset_state:
                     controller.reset()
                     break
 
+                active = [e for e in range(batch) if not bool(done_mask[e])]
+                frames.save(obs_dict["policy"], frame_step, episodes_done, active)
+                frame_step += 1
                 policy_obs_dict = preprocess_obs_dict(
                     obs_dict["policy"], language_instruction
                 )

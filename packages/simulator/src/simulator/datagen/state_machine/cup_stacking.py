@@ -42,7 +42,7 @@ _IK_DLS_LAMBDA = 0.01
 _HOVER_Z_OFFSET = 0.15
 _GRASP_Z_OFFSET = 0.08
 _LIFT_Z_OFFSET = 0.25
-_RELEASE_Z_OFFSET = 0.09
+_STACKED_Z_OFFSET = 0.092  # blue cup above pink cup when it stands on it (measured)
 _GRIPPER_DOWN_ROLL_W = math.pi
 _GRIPPER_DOWN_PITCH_W = 0.0
 _GRIPPER_DOWN_YAW_OFFSET_RANGE = (-0.15, 0.15)
@@ -52,6 +52,19 @@ _GRIPPER_DOWN_YAW_OFFSET_RANGE = (-0.15, 0.15)
 _SUCCESS_X_RANGE = (-0.02, 0.02)
 _SUCCESS_Y_RANGE = (-0.02, 0.02)
 _SUCCESS_Z_RANGE = (0.08, 0.10)
+# The cup must also have stood there for this many steps: an off-centre cup can wobble for a second and then fall.
+_SUCCESS_HOLD_STEPS = 30
+
+# The arm moves at about 0.14 m/s, so far cups need more time than the nominal phase length. These phases go on
+# until the arm has arrived, for at most this many extra steps (worst case 1120 steps = 18.7 s, below the 20 s limit).
+_MAX_EXTRA_STEPS = {1: 120, 3: 100, 4: 240, 5: 40}
+_APPROACH_TOLERANCE = 0.010  # hand to grasp point
+_CARRY_XY_TOLERANCE = 0.005  # blue cup to the pink cup's axis
+_CARRY_Z_TOLERANCE = 0.015
+_CLEAR_HEIGHT = 0.13  # blue above pink before moving sideways (stacked: 0.092), so the cups cannot collide
+_PLACE_Z_TOLERANCE = 0.002
+_OPEN_STEPS = 20  # the hand stands still while the fingers open; moving it then knocks the cup over
+_MAX_GRASP_OFFSET = 0.02  # limit of the centring correction, for when the cup was not grasped
 
 _FRANKA_REST_JOINT_POS = {
     "panda_joint1": 0.0,
@@ -111,7 +124,7 @@ class CupStackingStateMachine(StateMachineBase):
     returning actions.
     """
 
-    MAX_STEPS: int = 720
+    MAX_STEPS: int = 1120
 
     def __init__(self) -> None:
         self._step_count: int = 0
@@ -130,6 +143,9 @@ class CupStackingStateMachine(StateMachineBase):
         self._pink_retreat_target_w: torch.Tensor | None = None
         self._gripper_down_yaw_w: torch.Tensor | None = None
         self._gripper_down_yaw_offset_w: torch.Tensor | None = None
+        self._release_ee_pos_w: torch.Tensor | None = None
+        self._stacked_steps: torch.Tensor | None = None
+        self._arrived: bool = True
         self._event: int = 0
         self._events_dt = [
             160,  # Phase 0: Move above the blue cup
@@ -137,8 +153,8 @@ class CupStackingStateMachine(StateMachineBase):
             20,  # Phase 2: Close gripper to grasp
             100,  # Phase 3: Lift blue cup upward
             120,  # Phase 4: Move blue cup above the pink cup
-            40,  # Phase 5: Lower/place and release
-            80,  # Phase 6: Move up and away
+            40,  # Phase 5: Lower onto the pink cup
+            100,  # Phase 6: Open the gripper, then move up and away
         ]
 
     # ------------------------------------------------------------------
@@ -180,7 +196,13 @@ class CupStackingStateMachine(StateMachineBase):
         self._rest_ee_pos_w = self._ee_pos_w(robot).clone()
 
     def success_mask(self, env) -> torch.Tensor:
-        """(num_envs,) bool: which envs have the blue cup centered over and above the pink cup."""
+        """(num_envs,) bool: which envs have the blue cup standing on the pink cup, now and for the last steps."""
+        if self._stacked_steps is None:
+            return torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+        return torch.logical_and(self._stacked_now(env), self._stacked_steps >= _SUCCESS_HOLD_STEPS)
+
+    def _stacked_now(self, env) -> torch.Tensor:
+        """(num_envs,) bool: which envs have the blue cup centered over and above the pink cup at this moment."""
         blue_cup_pos = env.scene[_BLUE_CUP_NAME].data.root_pos_w - env.scene.env_origins
         pink_cup_pos = env.scene[_PINK_CUP_NAME].data.root_pos_w - env.scene.env_origins
 
@@ -225,12 +247,46 @@ class CupStackingStateMachine(StateMachineBase):
             target_pos_w, gripper_cmd = self._phase_lift_blue(blue_cup_pos_w, num_envs, device)
         elif self._event == 4:
             target_pos_w, gripper_cmd = self._phase_move_above_pink(pink_cup_pos_w, num_envs, device)
+            target_pos_w[:, :2] += self._grasp_offset_xy(robot, blue_cup_pos_w)
         elif self._event == 5:
             target_pos_w, gripper_cmd = self._phase_lower_to_release(pink_cup_pos_w, num_envs, device)
+            target_pos_w[:, :2] += self._grasp_offset_xy(robot, blue_cup_pos_w)
+            # Goal for the cup, not the hand: the arm slows down before the cups touch and does not press.
+            target_pos_w[:, 2] += (self._ee_pos_w(robot)[:, 2] - blue_cup_pos_w[:, 2]).clamp(0.0, _HOVER_Z_OFFSET)
         else:
             target_pos_w, gripper_cmd = self._phase_lift_away(pink_cup_pos_w, num_envs, device)
+            if self._release_ee_pos_w is None:
+                self._release_ee_pos_w = self._ee_pos_w(robot).clone()
+                self._stacked_steps = torch.zeros(num_envs, dtype=torch.long, device=device)
+            target_pos_w[:, :2] = self._release_ee_pos_w[:, :2]  # straight up, not sideways against the cup
+            if self._step_count < _OPEN_STEPS:
+                target_pos_w = self._release_ee_pos_w.clone()
+            self._stacked_steps = torch.where(self._stacked_now(env), self._stacked_steps + 1, 0)
 
+        self._arrived = self._has_arrived(robot, target_pos_w, blue_cup_pos_w, pink_cup_pos_w)
         return self._joint_position_franka_action(env, target_pos_w, target_quat_w, gripper_cmd)
+
+    def _grasp_offset_xy(self, robot, blue_cup_pos_w) -> torch.Tensor:
+        """Hand position relative to the held cup: added to a hand target, it centres the cup instead of the hand."""
+        return _clamp_delta(self._ee_pos_w(robot)[:, :2] - blue_cup_pos_w[:, :2], _MAX_GRASP_OFFSET)
+
+    def _has_arrived(self, robot, target_pos_w, blue_cup_pos_w, pink_cup_pos_w) -> bool:
+        """Whether every env reached the goal of the current phase (True for phases that only run on time)."""
+        error = target_pos_w - self._ee_pos_w(robot)
+        if self._event == 1:
+            arrived = torch.linalg.norm(error, dim=-1) < _APPROACH_TOLERANCE
+        elif self._event == 3:
+            arrived = blue_cup_pos_w[:, 2] - pink_cup_pos_w[:, 2] > _CLEAR_HEIGHT
+        elif self._event == 4:
+            arrived = torch.logical_and(
+                torch.linalg.norm(error[:, :2], dim=-1) < _CARRY_XY_TOLERANCE,
+                torch.abs(error[:, 2]) < _CARRY_Z_TOLERANCE,
+            )
+        elif self._event == 5:
+            arrived = blue_cup_pos_w[:, 2] - pink_cup_pos_w[:, 2] < _STACKED_Z_OFFSET + _PLACE_Z_TOLERANCE
+        else:
+            return True
+        return bool(arrived.all().item())
 
     def _phase_move_above_target(self, blue_cup_pos_w, num_envs, device):
         target_pos_w = blue_cup_pos_w.clone()
@@ -263,8 +319,7 @@ class CupStackingStateMachine(StateMachineBase):
 
     def _phase_lower_to_release(self, pink_cup_pos_w, num_envs, device):
         target_pos_w = pink_cup_pos_w.clone()
-        target_pos_w[:, 2] += _RELEASE_Z_OFFSET
-        #target_pos_w[:, 1] += 0.01 # +y 1cm
+        target_pos_w[:, 2] += _STACKED_Z_OFFSET
         return target_pos_w, _constant_gripper(num_envs, device, _GRIPPER_CLOSE)
 
     def _phase_lift_away(self, pink_cup_pos_w, num_envs, device):
@@ -273,12 +328,15 @@ class CupStackingStateMachine(StateMachineBase):
         return target_pos_w, _constant_gripper(num_envs, device, _GRIPPER_OPEN)
 
     def advance(self) -> None:
-        """Advance the scripted timeline."""
+        """Advance the scripted timeline; a phase in _MAX_EXTRA_STEPS waits until the arm has arrived."""
         if self._episode_done:
             return
 
         self._step_count += 1
-        if self._step_count < self._events_dt[self._event]:
+        nominal = self._events_dt[self._event]
+        if self._step_count < nominal:
+            return
+        if not self._arrived and self._step_count < nominal + _MAX_EXTRA_STEPS.get(self._event, 0):
             return
 
         self._event += 1
@@ -291,6 +349,9 @@ class CupStackingStateMachine(StateMachineBase):
         self._step_count = 0
         self._episode_done = False
         self._event = 0
+        self._arrived = True
+        self._release_ee_pos_w = None
+        self._stacked_steps = None
         self._initial_ee_pos_w = None
         self._home_start_pos = None
         self._blue_lift_target_w = None

@@ -25,7 +25,8 @@
 # This VM type cannot be paused: upload first, then DELETE the instance on brev.nvidia.com.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-export PATH="$HOME/.local/bin:$PATH"
+export PATH="$HOME/.local/bin:$PATH:/usr/sbin:/sbin"
+export PYTHONUNBUFFERED=1   # the simulator exits hard, which loses buffered output
 TASK="${TASK:-HCIS-CupStacking-SingleArm-v0}"
 HF_USER="${HF_USER:-EGOcross}"
 
